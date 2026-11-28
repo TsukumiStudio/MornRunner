@@ -163,8 +163,8 @@ pipeline {
                       exit 0
                     fi
                     cd tap
-                    git config user.name 'mornjenkins[bot]'
-                    git config user.email '360150882+mornjenkins[bot]@users.noreply.github.com'
+                    git config user.name 'TsukumiStudioDev'
+                    git config user.email '323561628+TsukumiStudioDev@users.noreply.github.com'
                     git add Casks/mornrunner.rb
                     if ! git diff --cached --quiet; then
                       git commit -m "mornrunner ${VERSION}"
