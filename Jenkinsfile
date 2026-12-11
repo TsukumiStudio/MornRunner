@@ -52,6 +52,13 @@ pipeline {
       when { tag pattern: 'v\\d+\\.\\d+\\.\\d+', comparator: 'REGEXP' }
       environment {
         VERSION = "${env.TAG_NAME.substring(1)}"
+        // GitHub への git push (MornNotary への依頼、tap) は、その段の GH_TOKEN を gh から渡す。
+        // Homebrew の git の既定 (/opt/homebrew/etc/gitconfig の osxkeychain) は読まない (キーチェーンが読めないと「could not read Username」で止まるため)。
+        // 空の値で helper を消す書き方は、Jenkins が空の環境変数を落とすので使えない
+        GIT_CONFIG_NOSYSTEM = '1'
+        GIT_CONFIG_COUNT = '1'
+        GIT_CONFIG_KEY_0 = 'credential.https://github.com.helper'
+        GIT_CONFIG_VALUE_0 = '!gh auth git-credential'
       }
       stages {
         // MornNotary の sign.sh が段階呼び出し (request/wait/fetch) に対応していなければ、Request で一括して行う
