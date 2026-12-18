@@ -1,92 +1,157 @@
 name: Release mac app
 
+# A vN.N.N tag builds the app, signs it through MornNotary, publishes the GitHub Release and updates the Homebrew tap.
+# A manual run on main rehearses the same steps and publishes nothing. It asks MornNotary to sign only when `sign` is set.
 on:
   workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign and notarize through MornNotary, and keep the signed app as an artifact
+        type: boolean
+        default: false
   push:
-    tags: ['v*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: mornrunner-release
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   release:
     if: github.event_name == 'workflow_dispatch' || vars.MORN_RELEASE_AUTOMATION == 'true'
-    runs-on: macos-latest
+    # The runner's job-started hook rejects every ref except main and vN.N.N tags.
+    runs-on: [self-hosted, mornrunner]
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      PUBLISH: ${{ github.event_name == 'push' }}
+      SIGN: ${{ github.event_name == 'push' || inputs.sign }}
+      # The runner's user is signed in to GitHub. gh and git must act with the token of the step, never with that login:
+      # every step gets the repository token unless it sets its own, and git asks gh for it instead of the keychain.
+      GH_TOKEN: ${{ github.token }}
+      GIT_CONFIG_NOSYSTEM: 1
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: credential.https://github.com.helper
+      GIT_CONFIG_VALUE_0: '!gh auth git-credential'
     steps:
-      - uses: actions/checkout@v4
-      - name: Check release secrets
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ignore the gh and git settings of the runner's user
+        run: |
+          mkdir -p "$RUNNER_TEMP/gh"
+          echo "GH_CONFIG_DIR=$RUNNER_TEMP/gh" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+      - name: Check the release secrets
         env:
           MORN_NOTARY_TOKEN: ${{ secrets.MORN_NOTARY_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          set -euo pipefail
           for name in MORN_NOTARY_TOKEN HOMEBREW_TAP_TOKEN; do
             if [ -z "${!name:-}" ]; then echo "::error::Set ${name} in Actions secrets."; exit 1; fi
           done
-      - name: Test
-        run: swift test
-      - name: Build universal app
+          # An expired token stops the release here, before anything is signed or published
+          test "$(GH_TOKEN=$MORN_NOTARY_TOKEN gh api repos/matsufriends/MornNotary --jq .permissions.push)" = true
+          test "$(GH_TOKEN=$HOMEBREW_TAP_TOKEN gh api repos/TsukumiStudio/homebrew-tap --jq .permissions.push)" = true
+      - name: Version
         run: |
-          set -euo pipefail
-          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Support/Info.plist)
-          if [ "$GITHUB_EVENT_NAME" = push ]; then VERSION="${GITHUB_REF_NAME#v}"; fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          VERSION="$VERSION" UNIVERSAL=1 zsh build.sh
-      - name: Sign and notarize via MornNotary
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Support/Info.plist)
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Lint
+        run: |
+          zsh -n build.sh
+          ruby -c Support/mornrunner.rb.in
+      - run: swift test
+      - name: Build the universal app
+        run: UNIVERSAL=1 zsh build.sh
+      - run: Support/verify-app.sh dist/MornRunner.app "$VERSION"
+      - name: 'Sign: request'
+        if: env.SIGN == 'true'
         env:
           GH_TOKEN: ${{ secrets.MORN_NOTARY_TOKEN }}
         run: |
-          set -euo pipefail
-          gh auth setup-git
+          mkdir "$RUNNER_TEMP/notary-state"
           gh repo clone matsufriends/MornNotary "$RUNNER_TEMP/MornNotary" -- --depth 1
-          bash "$RUNNER_TEMP/MornNotary/sign.sh" dist/MornRunner.app
+          bash "$RUNNER_TEMP/MornNotary/sign.sh" request dist/MornRunner.app "$RUNNER_TEMP/notary-state"
+      - name: 'Sign: wait'
+        if: env.SIGN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MORN_NOTARY_TOKEN }}
+        run: bash "$RUNNER_TEMP/MornNotary/sign.sh" wait "$RUNNER_TEMP/notary-state"
+      - name: 'Sign: fetch'
+        if: env.SIGN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MORN_NOTARY_TOKEN }}
+        run: |
+          bash "$RUNNER_TEMP/MornNotary/sign.sh" fetch "$RUNNER_TEMP/notary-state"
           mv dist/MornRunner-signed.zip dist/MornRunner.app.zip
-      # Tag pushes publish the same ZIP to the GitHub Release; keep an artifact only for manual runs.
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify the signed app
+        if: env.SIGN == 'true'
+        run: |
+          out=$(mktemp -d)
+          trap 'rm -rf "$out"' EXIT
+          ditto -x -k dist/MornRunner.app.zip "$out"
+          app="$out/MornRunner.app"
+          codesign --verify --strict --deep -vv "$app"
+          assessed=$(spctl --assess --type execute -vv "$app" 2>&1) || true
+          echo "$assessed"
+          grep -q 'Notarized Developer ID' <<<"$assessed"
+          xcrun stapler validate "$app"
+          Support/verify-app.sh "$app" "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.SIGN == 'true' && env.PUBLISH != 'true'
         with:
           name: MornRunner
           path: dist/MornRunner.app.zip
           retention-days: 1
-      - name: Prepare Homebrew cask
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          if-no-files-found: error
+      - name: Publish the GitHub Release
+        if: env.PUBLISH == 'true'
         run: |
-          set -euo pipefail
-          gh auth setup-git
-          gh repo clone TsukumiStudio/homebrew-tap tap -- --depth 1
-          SHA=$(shasum -a 256 dist/MornRunner.app.zip | awk '{print $1}')
-          mkdir -p tap/Casks
-          sed -e "s/@VERSION@/${VERSION}/g" -e "s/@SHA256@/${SHA}/g" Support/mornrunner.rb.in > tap/Casks/mornrunner.rb
-          ruby -c tap/Casks/mornrunner.rb
-          git -C tap push --dry-run origin HEAD:main
-      - name: Publish release
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/MornRunner.app.zip --clobber
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/MornRunner.app.zip --clobber -R "$GITHUB_REPOSITORY"
           else
-            gh release create "$GITHUB_REF_NAME" dist/MornRunner.app.zip --generate-notes
+            gh release create "$GITHUB_REF_NAME" dist/MornRunner.app.zip --generate-notes --verify-tag -R "$GITHUB_REPOSITORY"
           fi
-      - name: Update Homebrew tap
-        if: github.event_name == 'push'
+      - name: Update the Homebrew tap
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          set -euo pipefail
-          cd tap
-          git config user.name 'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          sha=$(shasum -a 256 dist/MornRunner.app.zip | awk '{print $1}')
+          tap="$RUNNER_TEMP/tap"
+          gh repo clone TsukumiStudio/homebrew-tap "$tap" -- --depth 1
+          mkdir -p "$tap/Casks"
+          sed -e "s/@VERSION@/${VERSION}/g" -e "s/@SHA256@/${sha}/g" Support/mornrunner.rb.in > "$tap/Casks/mornrunner.rb"
+          ruby -c "$tap/Casks/mornrunner.rb"
+          cd "$tap"
+          git diff
+          # The commit is authored by the owner of the token that pushes it
+          login=$(gh api user --jq .login)
+          git config user.name "$login"
+          git config user.email "$(gh api user --jq .id)+${login}@users.noreply.github.com"
           git add Casks/mornrunner.rb
-          if ! git diff --cached --quiet; then
-            git commit -m "mornrunner ${VERSION}"
-            git pull --rebase origin main
-            git push origin HEAD:main
+          git diff --cached --quiet || git commit -m "mornrunner ${VERSION}"
+          if [ "$PUBLISH" != true ]; then
+            # A manual run stops here. The dry run still fails when the token cannot push to the tap
+            git push --dry-run origin HEAD:main
+            exit 0
           fi
+          # Another release that shares the tap may push in between
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then exit 0; fi
+            sleep $((attempt * 5))
+          done
+          exit 1
