@@ -1,15 +1,28 @@
 name: Test
+
 on:
   push:
     branches: [main]
   pull_request:
+
 permissions:
   contents: read
+
 jobs:
   test:
-    runs-on: macos-latest
+    # Pull requests (forks and Dependabot included) run on a GitHub-hosted runner.
+    # The self-hosted runner takes pushes to main only: its job-started hook rejects pull requests and other refs.
+    runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "mornrunner"]') || 'macos-latest' }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint
+        run: |
+          zsh -n build.sh
+          ruby -c Support/mornrunner.rb.in
       - run: swift test
-      - run: zsh -n build.sh
-      - run: ruby -c Support/mornrunner.rb.in
+      - name: Build the universal app
+        run: UNIVERSAL=1 zsh build.sh
+      - run: Support/verify-app.sh dist/MornRunner.app
