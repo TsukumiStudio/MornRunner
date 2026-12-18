@@ -126,7 +126,8 @@ dist/MornRunner.app/Contents/MacOS/MornRunner --status   # 状態を JSON で出
 
 ### リリース
 
-`Support/Info.plist` のバージョンを上げて `v*` タグを push すると、GitHub Actions がテスト → Universal ビルド → MornNotary（非公開）で署名・公証 → Release 公開 → `TsukumiStudio/homebrew-tap` の Cask 更新まで行います。
-必要な設定: Secrets `MORN_NOTARY_TOKEN`・`HOMEBREW_TAP_TOKEN`、Variable `MORN_RELEASE_AUTOMATION=true`。
+`Support/Info.plist` のバージョンを上げて `v1.2.3` 形式のタグを push すると、GitHub Actions がテスト → Universal ビルド → MornNotary（非公開）で署名・公証 → Release 公開 → `TsukumiStudio/homebrew-tap` の Cask 更新まで行います。
+Actions の「Release mac app」を main で手動実行すると、公開せずに同じ手順を試せます（`sign` を付けたときだけ署名を依頼します）。
+必要な設定: Secrets `MORN_NOTARY_TOKEN`・`HOMEBREW_TAP_TOKEN`、Variable `MORN_RELEASE_AUTOMATION=true`、ラベル `mornrunner` のセルフホストランナー（main の検査とリリースが使います。PR の検査は GitHub のランナーで動きます）。
 
 参考: [GitHub のランナー追加手順](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
